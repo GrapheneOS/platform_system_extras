@@ -15,6 +15,8 @@
  */
 
 #include <getopt.h>
+#include <string.h>
+#include <sys/auxv.h>
 #include <unistd.h>
 
 #include <android-base/file.h>
@@ -69,6 +71,7 @@ void PrintUsage(const char* progname) {
          "\n"
       << "USAGE: " << progname
       << "\n"
+         "      [-e]\n"
          "      [-s PROPERTY_NAME]\n"
          "      [-f PROPERTY_NAME]\n"
          "      [none,][memtag,][memtag-once,][memtag-kernel,][memtag-kernel-once,][memtag-off,]\n"
@@ -77,6 +80,9 @@ void PrintUsage(const char* progname) {
          "      [-t PATH_TO_FAKE_MISC_PARTITION]\n"
 
          "OPTIONS:\n"
+         "  -e\n"
+         "      Persistently enable userspace MTE. Fail if MTE is unavailable on this boot.\n"
+         "      For use with init's reboot_on_failure, exclusive of -s, -f and mode arguments.\n"
          "  -s PROPERTY_NAME\n"
          "      Sets the system property 'PROPERTY_NAME' to the new MTE mode (if provided), or to\n"
          "      the current value from the /misc partition.\n"
@@ -263,7 +269,49 @@ int DoSetProp(const std::function<bool(misc_memtag_message*, std::string*)>& rea
   return UpdateProp(set_prop, m) ? 0 : 1;
 }
 
+int EnsureMteEnabled(
+    const std::function<bool(misc_memtag_message*, std::string*)>& read_message,
+    const std::function<bool(const misc_memtag_message&, std::string*)>& write_message) {
+  std::string err;
+  misc_memtag_message current = {};
+  if (!read_message(&current, &err)) {
+    LOG(ERROR) << "Failed to read memtag message: " << err;
+    return 1;
+  }
+
+  misc_memtag_message requested = current;
+  if (current.magic != MISC_MEMTAG_MAGIC_HEADER) {
+    // The record is empty after a factory reset.
+    requested = {.version = MISC_MEMTAG_MESSAGE_VERSION, .magic = MISC_MEMTAG_MAGIC_HEADER};
+  } else if (current.version != MISC_MEMTAG_MESSAGE_VERSION) {
+    LOG(ERROR) << "Unsupported memtag message version: " << static_cast<int>(current.version);
+    return 1;
+  }
+  // Keep independent kernel tagging requests and reserved data intact.
+  requested.memtag_mode &=
+      ~(MISC_MEMTAG_MODE_MEMTAG_OFF | MISC_MEMTAG_MODE_MEMTAG_ONCE | MISC_MEMTAG_MODE_FORCED);
+  requested.memtag_mode |= MISC_MEMTAG_MODE_MEMTAG;
+  if (memcmp(&current, &requested, sizeof(current)) != 0) {
+    if (!write_message(requested, &err)) {
+      LOG(ERROR) << "Failed to write memtag message: " << err;
+      return 1;
+    }
+    if (!read_message(&current, &err) || memcmp(&current, &requested, sizeof(current)) != 0) {
+      LOG(ERROR) << "Failed to verify memtag message: " << err;
+      return 1;
+    }
+  }
+
+  // Only the running kernel can confirm that firmware provisioned tag storage.
+#if defined(__aarch64__)
+  if (getauxval(AT_HWCAP2) & HWCAP2_MTE) return 0;
+#endif
+  LOG(INFO) << "MTE requested but unavailable on this boot, reboot required";
+  return 1;
+}
+
 int main(int argc, char** argv) {
+  bool ensure_enabled = false;
   const char* set_prop = nullptr;
   const char* flag_prop = nullptr;
   int opt;
@@ -273,8 +321,11 @@ int main(int argc, char** argv) {
       WriteMiscMemtagMessage;
 
   android::base::unique_fd fake_partition_fd;
-  while ((opt = getopt(argc, argv, "s:t:f:")) != -1) {
+  while ((opt = getopt(argc, argv, "es:t:f:")) != -1) {
     switch (opt) {
+      case 'e':
+        ensure_enabled = true;
+        break;
       case 's':
         // Set property in argument to state of misc partition. If given by
         // itself, sets the property to the current state. We do this on device
@@ -308,6 +359,14 @@ int main(int argc, char** argv) {
         PrintUsage(argv[0]);
         return 1;
     }
+  }
+
+  if (ensure_enabled) {
+    if (optind != argc || set_prop || flag_prop) {
+      PrintUsage(argv[0]);
+      return 1;
+    }
+    return EnsureMteEnabled(read_memtag_message, write_memtag_message);
   }
 
   const char* value = optind < argc ? argv[optind++] : nullptr;
